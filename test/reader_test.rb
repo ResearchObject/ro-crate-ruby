@@ -523,4 +523,124 @@ class ReaderTest < Test::Unit::TestCase
     assert_equal 'https://w3id.org/ro/crate/1.1', crate.metadata.spec_url
     assert_equal 'https://w3id.org/ro/crate/1.1/context', crate.metadata.context_url
   end
+
+  test 'refuses data entity with path traversing outside crate in a zip' do
+    Dir.mktmpdir do |dir|
+      secret = ::File.join(dir, 'secret.txt')
+      ::File.write(secret, 'top secret')
+      zip_path = ::File.join(dir, 'evil.crate.zip')
+      evil_id = '../' * 20 + secret.delete_prefix('/')
+      Zip::File.open(zip_path, create: true) do |zip|
+        zip.get_output_stream('ro-crate-metadata.json') { |f| f.write(traversal_metadata(evil_id)) }
+      end
+
+      e = check_exception(ROCrate::ReadException) do
+        ROCrate::Reader.read(zip_path, target_dir: Dir.mktmpdir(nil, dir))
+      end
+      assert_include e.message, 'Data Entity path is outside the crate'
+    end
+  end
+
+  test 'refuses data entity with path traversing outside crate in a directory' do
+    Dir.mktmpdir do |dir|
+      ::File.write(::File.join(dir, 'secret.txt'), 'top secret')
+      crate_dir = ::File.join(dir, 'crate')
+      ::Dir.mkdir(crate_dir)
+      ['../secret.txt', '%2E%2E/secret.txt', '..%2Fsecret.txt'].each do |evil_id|
+        ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata(evil_id))
+
+        e = check_exception(ROCrate::ReadException) do
+          ROCrate::Reader.read(crate_dir)
+        end
+        assert_include e.message, 'Data Entity path is outside the crate', "#{evil_id} was not refused"
+      end
+
+      ['/secret.txt', '//secret.txt', ::File.join(dir, 'secret.txt')].each do |evil_id|
+        ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata(evil_id))
+
+        e = check_exception(ROCrate::ReadException) do
+          ROCrate::Reader.read(crate_dir)
+        end
+        assert_include e.message, 'Data Entity has absolute path', "#{evil_id} was not refused"
+      end
+    end
+  end
+
+  test 'refuses data entity that is a symlink to a file outside the crate' do
+    Dir.mktmpdir do |dir|
+      secret = ::File.join(dir, 'secret.txt')
+      ::File.write(secret, 'top secret')
+      crate_dir = ::File.join(dir, 'crate')
+      ::Dir.mkdir(crate_dir)
+      ::File.symlink(secret, ::File.join(crate_dir, 'diagram.svg'))
+      ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata('diagram.svg'))
+
+      e = check_exception(ROCrate::ReadException) do
+        ROCrate::Reader.read(crate_dir)
+      end
+      assert_include e.message, 'Data Entity path is outside the crate: diagram.svg'
+    end
+  end
+
+  test 'refuses data entity within a symlinked directory outside the crate' do
+    Dir.mktmpdir do |dir|
+      outside = ::File.join(dir, 'outside')
+      ::Dir.mkdir(outside)
+      ::File.write(::File.join(outside, 'secret.txt'), 'top secret')
+      crate_dir = ::File.join(dir, 'crate')
+      ::Dir.mkdir(crate_dir)
+      ::File.symlink(outside, ::File.join(crate_dir, 'data'))
+      ['data/secret.txt', 'data/'].each do |evil_id|
+        ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata(evil_id))
+
+        e = check_exception(ROCrate::ReadException) do
+          ROCrate::Reader.read(crate_dir)
+        end
+        assert_include e.message, 'Data Entity path is outside the crate', "#{evil_id} was not refused"
+      end
+    end
+  end
+
+  test 'allows data entity that is a symlink to a file inside the crate' do
+    Dir.mktmpdir do |dir|
+      crate_dir = ::File.join(dir, 'crate')
+      ::FileUtils.mkdir_p(::File.join(crate_dir, 'images'))
+      ::File.write(::File.join(crate_dir, 'diagram.svg'), '<svg/>')
+      ::File.symlink('../diagram.svg', ::File.join(crate_dir, 'images', 'workflow diagram.svg'))
+      ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata('images/workflow%20diagram.svg'))
+
+      crate = ROCrate::Reader.read(crate_dir)
+      entity = crate.dereference('images/workflow%20diagram.svg')
+      assert_not_nil entity
+      assert_equal '<svg/>', entity.source.read
+    end
+  end
+
+  test 'allows data entity whose path has redundant but contained traversal' do
+    Dir.mktmpdir do |dir|
+      crate_dir = ::File.join(dir, 'crate')
+      ::FileUtils.mkdir_p(::File.join(crate_dir, 'a'))
+      ::File.write(::File.join(crate_dir, 'b.txt'), 'hello')
+      ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata('a/../b.txt'))
+
+      crate = ROCrate::Reader.read(crate_dir)
+      entity = crate.data_entities.first
+      assert_not_nil entity
+      assert_equal 'hello', entity.source.read
+    end
+  end
+
+  private
+
+  def traversal_metadata(id)
+    {
+      '@context' => 'https://w3id.org/ro/crate/1.1/context',
+      '@graph' => [
+        { '@id' => 'ro-crate-metadata.json', '@type' => 'CreativeWork',
+          'about' => { '@id' => './' }, 'conformsTo' => { '@id' => 'https://w3id.org/ro/crate/1.1' } },
+        { '@id' => './', '@type' => 'Dataset', 'hasPart' => [{ '@id' => id }], 'mainEntity' => { '@id' => id } },
+        { '@id' => id, '@type' => id.end_with?('/') ? 'Dataset' : 'File' }
+      ]
+    }.to_json
+  end
 end

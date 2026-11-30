@@ -270,8 +270,8 @@ module ROCrate
         decoded_id = nil
       elsif !id.start_with?('#')
         [id, decoded_id].each do |i|
-          fullpath = ::File.join(source, i)
-          path = Pathname.new(fullpath) if ::File.exist?(fullpath)
+          fullpath = safe_local_path(source, i)
+          path = fullpath if fullpath.exist?
         end
         if path.nil?
           raise ROCrate::ReadException, "Local Data Entity not found in crate: #{id}"
@@ -281,6 +281,44 @@ module ROCrate
       entity_class.new(crate, path, decoded_id, entity_props)
     end
 
+    ##
+    # Resolve a local data entity's ID to a path within the crate's root directory, raising an exception if the
+    # resulting path (or the target of any symlinks along it) is outside of the crate's root.
+    #
+    # @param source [String, ::File, Pathname] The location of the RO-Crate being read.
+    # @param id [String] The local ID of the data entity.
+    #
+    # @raise [ROCrate::ReadException] Raised if the path resolves to a location outside the crate.
+    #
+    # @return [Pathname] The path to the data entity (which may not exist).
+    def self.safe_local_path(source, id)
+      raise ROCrate::ReadException, "Data Entity has absolute path: #{id}" if id.start_with?('/')
+      base = Pathname.new(::File.expand_path(source))
+      path = base.join(id).expand_path
+      unsafe = !within?(base, path)
+      if !unsafe && path.exist?
+        begin
+          unsafe = !within?(base.realpath, path.realpath)
+        rescue SystemCallError
+          unsafe = true
+        end
+      end
+      raise ROCrate::ReadException, "Data Entity path is outside the crate: #{id}" if unsafe
+
+      path
+    end
+
+    ##
+    # Is the given path the same as, or nested within, the given base directory?
+    #
+    # @param base [Pathname] An absolute path to a directory.
+    # @param path [Pathname] An absolute path.
+    # @return [Boolean]
+    def self.within?(base, path)
+      path.relative_path_from(base).each_filename.first != '..'
+    rescue ArgumentError # Handle unrelatable paths, e.g. on different drives.
+      false
+    end
 
     ##
     # Extract the metadata entity from the entity hash, according to the rules defined here:
