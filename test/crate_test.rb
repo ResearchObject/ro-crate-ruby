@@ -406,4 +406,49 @@ class CrateTest < Test::Unit::TestCase
       $stderr = original_stderr
     end
   end
+
+  test 'refuses absolute crate_path for data entities' do
+    crate = ROCrate::Crate.new
+    source = fixture_file('info.txt').path
+
+    ['/etc/passwd', '//etc/passwd', Pathname.new('/etc/passwd')].each do |crate_path|
+      e = check_exception(ArgumentError) { crate.add_file(source, crate_path) }
+      assert_include e.message, 'crate_path must be relative'
+      e = check_exception(ArgumentError) { ROCrate::File.new(crate, source, crate_path) }
+      assert_include e.message, 'crate_path must be relative'
+    end
+    e = check_exception(ArgumentError) { crate.add_directory(fixture_file('directory').path, '/abs/dir') }
+    assert_include e.message, 'crate_path must be relative'
+
+    assert_equal 'info.txt', crate.add_file(source).id
+    assert_equal 'nested/info.txt', crate.add_file(source, 'nested/info.txt').id
+    assert_equal 'http://example.com/data.csv', crate.add_external_file('http://example.com/data.csv').id
+  end
+
+  test 'refuses crate_path that leads outside the crate' do
+    crate = ROCrate::Crate.new
+    source = fixture_file('info.txt').path
+
+    ['../escaped.txt', 'a/../../escaped.txt', 'a/./../b/../../escaped.txt', '..', Pathname.new('../x')].each do |crate_path|
+      e = check_exception(ArgumentError) { crate.add_file(source, crate_path) }
+      assert_include e.message, 'crate_path must be within the crate root'
+    end
+    e = check_exception(ArgumentError) { crate.add_directory(fixture_file('directory').path, '../dir') }
+    assert_include e.message, 'crate_path must be within the crate root'
+
+    # Paths that stay within the crate are fine
+    assert_equal 'a/../b.txt', crate.add_file(source, 'a/../b.txt').id
+    assert_equal 'x..y/..z.txt', crate.add_file(source, 'x..y/..z.txt').id
+    # Literal (not percent-decoded) file name, so this stays within the crate
+    assert_equal '%2E%2E/x.txt', crate.add_file(source, '%2E%2E/x.txt').filepath
+    # Remote entities are not checked
+    assert crate.add_file('http://example.com/a/../../b.txt', 'http://example.com/a/../../b.txt')
+
+    Dir.mktmpdir do |dir|
+      out = ::File.join(dir, 'out')
+      ROCrate::Writer.new(crate).write(out)
+      assert ::File.exist?(::File.join(out, 'b.txt'))
+      assert_empty Dir.children(dir) - ['out']
+    end
+  end
 end

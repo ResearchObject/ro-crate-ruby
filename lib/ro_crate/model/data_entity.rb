@@ -32,6 +32,8 @@ module ROCrate
     # @param crate_path [String, nil] The relative path within the RO-Crate where this data entity should be written.
     # Also used as the ID of the DataEntity. Will be taken from `properties` or generated if `crate_path` is nil.
     # @param properties [Hash{String => Object}] A hash of JSON-LD properties to associate with this DataEntity.
+    #
+    # @raise [ArgumentError] Raised if `crate_path` is an absolute path, or a relative path that leads outside the crate.
     def initialize(crate, source = nil, crate_path = nil, properties = {})
       if crate_path.is_a?(Hash) && properties.empty?
         properties = crate_path
@@ -43,6 +45,8 @@ module ROCrate
       if crate_path.nil?
         crate_path = @source.basename.to_s if @source.respond_to?(:basename)
         crate_path = @source.to_s if @source.is_a?(URI) && @source.absolute?
+      else
+        validate_crate_path(crate_path)
       end
 
       super(crate, crate_path, properties)
@@ -66,6 +70,26 @@ module ROCrate
     end
 
     private
+
+    ##
+    # Ensure the given crate path is a relative path that stays within the crate's root, e.g. `a/../b` is allowed, but
+    # `../b` is not. Absolute URIs (for remote data entities) are not checked.
+    #
+    # @param crate_path [String, Pathname] The relative path within the RO-Crate.
+    # @raise [ArgumentError] Raised if the path is absolute, or leads outside the crate.
+    def validate_crate_path(crate_path)
+      crate_path = crate_path.to_s
+      if crate_path.start_with?('/')
+        raise ArgumentError, "crate_path must be relative to the crate root, not absolute: #{crate_path}"
+      end
+
+      uri = URI(crate_path) rescue nil
+      return if uri&.absolute?
+
+      if Pathname.new(crate_path).cleanpath.each_filename.first == '..'
+        raise ArgumentError, "crate_path must be within the crate root: #{crate_path}"
+      end
+    end
 
     ##
     # Do some normalization of the given source. Coverts `::File` and `String` (if relative path) to `Pathname`
