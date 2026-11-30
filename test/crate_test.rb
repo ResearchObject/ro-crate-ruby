@@ -451,4 +451,47 @@ class CrateTest < Test::Unit::TestCase
       assert_empty Dir.children(dir) - ['out']
     end
   end
+
+  test 'add_all refuses files that resolve outside the source directory, unless allowed' do
+    Dir.mktmpdir do |dir|
+      ::File.write(::File.join(dir, 'secret.txt'), 'top secret')
+      ::FileUtils.mkdir_p(::File.join(dir, 'outside_dir'))
+      src = ::File.join(dir, 'src')
+      ::FileUtils.mkdir_p(::File.join(src, 'data'))
+      ::FileUtils.mkdir_p(::File.join(src, 'input'))
+      ::File.write(::File.join(src, 'data', 'big_file'), 'big')
+      # Internal symlinks
+      ::File.symlink('../data/big_file', ::File.join(src, 'input', 'a'))
+      ::File.symlink(::File.join(src, 'data', 'big_file'), ::File.join(src, 'input', 'b'))
+      ::File.symlink('data', ::File.join(src, 'data_link'))
+      # Dangling
+      ::File.symlink('../nope', ::File.join(src, 'input', 'dangling'))
+
+      [true, false].each do |create_entities|
+        crate = ROCrate::Crate.new
+        crate.add_all(src, create_entities)
+        assert_equal 'big', crate.payload['input/a'].read
+        assert_equal 'big', crate.payload['input/b'].read
+        assert crate.payload['input/a'].symlink?
+      end
+
+      ::File.symlink('../../secret.txt', ::File.join(src, 'input', 'evil'))
+      ::File.symlink(::File.join(dir, 'outside_dir'), ::File.join(src, 'evil_dir'))
+
+      [true, false].each do |create_entities|
+        crate = ROCrate::Crate.new
+        e = check_exception(ROCrate::Exception) { crate.add_all(src, create_entities) }
+        assert_include e.message, 'Directory contains files that resolve to locations outside of it:'
+        assert_include e.message, 'evil_dir'
+        assert_include e.message, 'input/evil'
+        assert_not_include e.message, 'input/a'
+        assert_empty crate.data_entities
+        refute crate.payload.key?('data/big_file')
+
+        crate = ROCrate::Crate.new
+        crate.add_all(src, create_entities, allow_external: true)
+        assert_equal 'top secret', crate.payload['input/evil'].read
+      end
+    end
+  end
 end

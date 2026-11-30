@@ -108,7 +108,11 @@ module ROCrate
           entry == ROCrate::Metadata::IDENTIFIER_1_0 }
 
       if metadata_file
-        metadata_json = ::File.read(::File.join(source, metadata_file))
+        metadata_path = ::File.join(source, metadata_file)
+        unless contained?(source, metadata_path)
+          raise ROCrate::ReadException, "Metadata file is outside the crate: #{metadata_file}"
+        end
+        metadata_json = ::File.read(metadata_path)
         begin
           metadata = JSON.parse(metadata_json)
         rescue JSON::ParserError => e
@@ -173,7 +177,28 @@ module ROCrate
         crate.add_contextual_entity(entity)
       end
 
+      check_for_external_entries(crate, source)
+
       crate
+    end
+
+    ##
+    # Check that none of the entries in the payload of the given crate (or its data entities) resolve to a location
+    # outside of the crate's root, e.g. symlinks to files elsewhere on the disk.
+    #
+    # @param crate [Crate] The RO-Crate being read.
+    # @param source [String, ::File, Pathname] The location of the RO-Crate being read.
+    #
+    # @raise [ROCrate::ReadException] Raised if any entries resolve to a location outside the crate.
+    def self.check_for_external_entries(crate, source)
+      external = crate.payload.select do |_, entry|
+        path = entry.path
+        path && ::File.exist?(path) && !contained?(source, path)
+      end.keys
+
+      return if external.empty?
+
+      raise ROCrate::ReadException, "Crate contains entries that resolve to locations outside the crate: #{external.join(', ')}"
     end
 
     ##
@@ -195,11 +220,12 @@ module ROCrate
         crate.metadata.context = context
         preview_properties = entity_hash.delete(ROCrate::Preview::IDENTIFIER)
         preview_path = ::File.join(source, ROCrate::Preview::IDENTIFIER)
-        preview_path = ::File.exist?(preview_path) ? Pathname.new(preview_path) : nil
+        preview_path = (::File.exist?(preview_path) && contained?(source, preview_path)) ? Pathname.new(preview_path) : nil
         if preview_properties || preview_path
           crate.preview = ROCrate::Preview.new(crate, preview_path, preview_properties || {})
         end
-        crate.add_all(source, false)
+        # External entries are checked for (and raise a ReadException) in `check_for_external_entries`.
+        crate.add_all(source, false, allow_external: true)
       end
     end
 
@@ -295,24 +321,30 @@ module ROCrate
       raise ROCrate::ReadException, "Data Entity has absolute path: #{id}" if id.start_with?('/')
       base = Pathname.new(::File.expand_path(source))
       path = base.join(id).expand_path
-      unsafe = !within?(base, path)
-      if !unsafe && path.exist?
-        begin
-          unsafe = !within?(base.realpath, path.realpath)
-        rescue SystemCallError
-          unsafe = true
-        end
-      end
+      unsafe = !within?(base, path) || (path.exist? && !contained?(base, path))
       raise ROCrate::ReadException, "Data Entity path is outside the crate: #{id}" if unsafe
 
       path
     end
 
     ##
+    # Does the given path, once any symlinks are resolved, point to a location within the given base directory
+    # (also with symlinks resolved)?
+    #
+    # @param base [String, Pathname] The path to a directory.
+    # @param path [String, Pathname] The path to check.
+    # @return [Boolean] true if the path is within the base directory, false if it is not or could not be resolved.
+    def self.contained?(base, path)
+      within?(Pathname.new(base).realpath, Pathname.new(path).realpath)
+    rescue SystemCallError
+      false
+    end
+
+    ##
     # Is the given path the same as, or nested within, the given base directory?
     #
     # @param base [Pathname] An absolute path to a directory.
-    # @param path [Pathname] An absolute path.
+    # @param path [Pathname] An absolute path to be tested.
     # @return [Boolean]
     def self.within?(base, path)
       path.relative_path_from(base).each_filename.first != '..'

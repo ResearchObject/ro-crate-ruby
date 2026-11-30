@@ -92,10 +92,25 @@ module ROCrate
     # @param source_directory [String, Pathname, ::File,] The source directory that will be included in the crate.
     # @param create_entities [Boolean] Whether to create data entities for the added content, or just include them anonymously.
     # @param include_hidden [Boolean] Whether to include hidden files, i.e. those prefixed by a `.` (period).
+    # @param allow_external [Boolean] Whether to allow files that resolve to a location outside of `source_directory`,
+    #   e.g. symlinks to files elsewhere on the disk. Symlinks to locations within `source_directory` are always allowed.
+    #
+    # @raise [ROCrate::Exception] Raised if `allow_external` is false and any files resolve to a location outside of
+    #   `source_directory`. Nothing is added to the crate in this case.
     #
     # @return [Array<DataEntity>] Any entities that were created from the directory contents. Will be empty if `create_entities` was false.
-    def add_all(source_directory, create_entities = true, include_hidden: false)
+    def add_all(source_directory, create_entities = true, include_hidden: false, allow_external: false)
       added = []
+
+      unless allow_external
+        external = list_all_files(source_directory, include_hidden: include_hidden).select do |rel_path|
+          path = ::File.join(source_directory, rel_path)
+          ::File.exist?(path) && !ROCrate::Reader.contained?(source_directory, path)
+        end
+        unless external.empty?
+          raise ROCrate::Exception, "Directory contains files that resolve to locations outside of it: #{external.join(', ')}"
+        end
+      end
 
       if create_entities
         list_all_files(source_directory, include_hidden: include_hidden).each do |rel_path|

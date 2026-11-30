@@ -630,6 +630,103 @@ class ReaderTest < Test::Unit::TestCase
     end
   end
 
+  test 'refuses crate with payload entries that are symlinks to locations outside the crate' do
+    Dir.mktmpdir do |dir|
+      secret = ::File.join(dir, 'secret.txt')
+      ::File.write(secret, 'top secret')
+
+      # Unlisted file in the crate root
+      crate_dir = ::File.join(dir, 'crate1')
+      ::Dir.mkdir(crate_dir)
+      ::File.symlink(secret, ::File.join(crate_dir, 'unlisted'))
+      ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata('#nothing'))
+      e = check_exception(ROCrate::ReadException) { ROCrate::Reader.read(crate_dir) }
+      assert_equal 'Crate contains entries that resolve to locations outside the crate: unlisted', e.message
+
+      # File within a directory data entity
+      crate_dir = ::File.join(dir, 'crate2')
+      ::FileUtils.mkdir_p(::File.join(crate_dir, 'data'))
+      ::File.symlink('../../secret.txt', ::File.join(crate_dir, 'data', 'evil'))
+      ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata('data/'))
+      e = check_exception(ROCrate::ReadException) { ROCrate::Reader.read(crate_dir) }
+      assert_equal 'Crate contains entries that resolve to locations outside the crate: data/evil', e.message
+    end
+  end
+
+  test 'allows crate with symlinks to locations inside the crate, and dangling symlinks' do
+    Dir.mktmpdir do |dir|
+      crate_dir = ::File.join(dir, 'crate')
+      ::FileUtils.mkdir_p(::File.join(crate_dir, 'data'))
+      ::File.write(::File.join(crate_dir, 'data', 'real.txt'), 'real')
+      ::File.symlink('real.txt', ::File.join(crate_dir, 'data', 'internal'))
+      ::File.symlink('data/real.txt', ::File.join(crate_dir, 'real-link'))
+      ::File.symlink(::File.join(dir, 'does-not-exist'), ::File.join(crate_dir, 'data', 'dangling'))
+      ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata('data/'))
+
+      crate = ROCrate::Reader.read(crate_dir)
+
+      assert_equal 'real', crate.payload['data/real.txt'].read
+      assert_equal 'real', crate.payload['data/internal'].read
+      assert_equal 'real', crate.payload['real-link'].read
+      assert crate.payload['data/internal'].symlink?
+      assert crate.payload['data/dangling'].symlink?
+
+      out = ::File.join(dir, 'out')
+      ROCrate::Writer.new(crate).write(out)
+      assert ::File.symlink?(::File.join(out, 'data', 'internal'))
+      assert_equal 'real', ::File.read(::File.join(out, 'data', 'internal'))
+    end
+  end
+
+  test 'ignores preview that is a symlink to a location outside the crate' do
+    Dir.mktmpdir do |dir|
+      secret = ::File.join(dir, 'secret.txt')
+      ::File.write(secret, 'top secret')
+      crate_dir = ::File.join(dir, 'crate')
+      ::Dir.mkdir(crate_dir)
+      ::File.symlink(secret, ::File.join(crate_dir, 'ro-crate-preview.html'))
+      ::File.write(::File.join(crate_dir, 'ro-crate-metadata.json'), traversal_metadata('#nothing'))
+
+      crate = ROCrate::Reader.read(crate_dir)
+
+      assert crate.preview.source.source.is_a?(ROCrate::PreviewGenerator)
+      refute_includes crate.preview.source.read, 'top secret'
+    end
+  end
+
+  test 'refuses metadata file that is a symlink to a location outside the crate' do
+    Dir.mktmpdir do |dir|
+      secret = ::File.join(dir, 'secret.txt')
+      ::File.write(secret, 'top secret')
+      crate_dir = ::File.join(dir, 'crate')
+      ::Dir.mkdir(crate_dir)
+      ::File.symlink(secret, ::File.join(crate_dir, 'ro-crate-metadata.json'))
+
+      e = check_exception(ROCrate::ReadException) do
+        ROCrate::Reader.read(crate_dir)
+      end
+      assert_include e.message, 'Metadata file is outside the crate'
+      refute_includes e.message, 'top secret'
+    end
+  end
+
+  test 'within? treats unrelatable paths as not within' do
+    base = Pathname.new(fixture_dir).expand_path
+    assert ROCrate::Reader.within?(base, base.join('info.txt'))
+    refute ROCrate::Reader.within?(base, base.join('..', 'x').expand_path)
+    # An absolute path cannot be related to a relative one ("different prefix" ArgumentError), as with paths on
+    # different Windows drives.
+    refute ROCrate::Reader.within?(base, Pathname.new('relative/path'))
+  end
+
+  test 'contained? treats unresolvable paths as not contained' do
+    assert ROCrate::Reader.contained?(fixture_dir, ::File.join(fixture_dir, 'info.txt'))
+    assert ROCrate::Reader.contained?(fixture_dir, ::File.join(fixture_dir, 'symlink'))
+    # realpath raises Errno::ENOENT for a path that does not exist
+    refute ROCrate::Reader.contained?(fixture_dir, ::File.join(fixture_dir, 'does-not-exist'))
+    refute ROCrate::Reader.contained?(::File.join(fixture_dir, 'does-not-exist'), ::File.join(fixture_dir, 'info.txt'))
+  end
+
   private
 
   def traversal_metadata(id)
